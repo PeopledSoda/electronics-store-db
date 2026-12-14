@@ -60,3 +60,192 @@
 В рамки данной БД **не входят**: учёт закупок у поставщиков и приходных накладных, распределение по нескольким физическим складам, возвраты уже доставленных товаров по гарантии, интеграция с внешним платёжным шлюзом и трекинг-API курьерских служб, хранение медиафайлов (фотографий) товаров.
 
 ---
+
+## 2. Концептуальная и логическая модели, нормализация до 3НФ
+
+### 2.1. Концептуальная модель (ER-диаграмма)
+Концептуальная модель предметной области «Интернет-магазин электроники» построена в нотации **«воронья лапка» (Crow’s Foot)**. На диаграмме отражены все сущности, их атрибуты, первичные ключи (`PK`), внешние ключи (`FK`), типы данных, а также кратность и обязательность связей.
+
+![ER-диаграмма базы данных «Интернет-магазин электроники»](er_diagram.png)
+
+*(Исходный код диаграммы в формате DBML хранится в файле `docs/er_diagram.dbml`).*
+
+#### Описание связей (кратность и обязательность):
+1. **`categories` — `products` (1 : N, необязательная со стороны товаров):**
+   Одна категория может содержать от 0 до N товаров (`0..N`); каждый товар обязательно относится ровно к одной категории (`1..1`).
+2. **`brands` — `products` (1 : N, необязательная со стороны товаров):**
+   Один бренд может выпускать от 0 до N товаров (`0..N`); каждый товар обязательно принадлежит ровно одному бренду (`1..1`).
+3. **`customers` — `addresses` (1 : N, необязательная со стороны адресов):**
+   У одного покупателя может быть от 0 до N адресов доставки (`0..N`); каждый адрес обязательно привязан к одному покупателю (`1..1`).
+4. **`customers` — `orders` (1 : N, необязательная со стороны заказов):**
+   Один покупатель может оформить от 0 до N заказов (`0..N`); каждый заказ обязательно принадлежит одному покупателю (`1..1`).
+5. **`addresses` — `orders` (1 : N):**
+   На один адрес может быть оформлено от 0 до N заказов (`0..N`); каждый заказ доставляется ровно по одному адресу (`1..1`).
+6. **`order_statuses` — `orders` (1 : N):**
+   Один статус может быть присвоен множеству заказов (`0..N`); каждый заказ в каждый момент времени имеет ровно один статус (`1..1`).
+7. **`orders` — `products` (M : N, раскрыта через `order_items`):**
+   Один заказ может включать множество товаров (`1..N`), и один товар может входить во множество заказов (`0..N`). Связь многие-ко-многим раскрыта ассоциативной сущностью `order_items`:
+    - `orders (1..1) ──< (1..N) order_items`
+    - `products (1..1) ──< (0..N) order_items`
+8. **`orders` — `payments` (1 : N):**
+   По одному заказу может быть от 0 до N попыток оплаты (`0..N`, например, неудачная попытка и последующий успешный платёж); каждый платёж относится ровно к одному заказу (`1..1`).
+9. **`payment_methods` — `payments` (1 : N):**
+   Одним способом оплаты может быть проведено множество платежей (`0..N`); каждый платёж выполняется ровно одним способом (`1..1`).
+10. **`customers` — `products` (M : N, раскрыта через `reviews`):**
+    Один покупатель может оставить отзывы на множество товаров (`0..N`), и один товар может иметь множество отзывов от разных покупателей (`0..N`). Связь раскрыта ассоциативной сущностью `reviews`:
+    - `customers (1..1) ──< (0..N) reviews`
+    - `products (1..1) ──< (0..N) reviews`
+11. **`audit_log`:**
+    Автономное системное отношение для фиксации истории изменений критических полей (`products.price`, `orders.status_id`).
+
+---
+
+### 2.2. Логическая схема базы данных
+Логическая схема получена из ER-диаграммы по стандартным правилам преобразования концептуальной модели в реляционную:
+- Каждая сильная сущность преобразована в отдельное отношение с простым суррогатным первичным ключом (`PK`).
+- Связи типа `1:N` реализованы путём добавления внешнего ключа (`FK`) в отношение на стороне «многие» (`N`).
+- Связи типа `M:N` раскрыты через промежуточные (ассоциативные) отношения `order_items` и `reviews`, содержащие внешние ключи к обеим связываемым таблицам и уникальные составные ограничения (`UNIQUE`), исключающие дублирование пар.
+
+**Итоговый перечень отношений (12 таблиц):**
+
+1. **categories** (**`category_id` [PK]**, `category_name` [UQ], `description`)
+2. **brands** (**`brand_id` [PK]**, `brand_name` [UQ], `country`)
+3. **order_statuses** (**`status_id` [PK]**, `status_name` [UQ], `is_final`)
+4. **payment_methods** (**`method_id` [PK]**, `method_name` [UQ], `is_active`)
+5. **customers** (**`customer_id` [PK]**, `full_name`, `email` [UQ], `phone` [UQ], `birth_date`, `registered_at`)
+6. **addresses** (**`address_id` [PK]**, *`customer_id` [FK -> customers]*, `city`, `street_address`, `apartment`, `is_default`)
+7. **products** (**`product_id` [PK]**, `sku` [UQ], `product_name`, *`category_id` [FK -> categories]*, *`brand_id` [FK -> brands]*, `price`, `stock_qty`, `warranty_months`, `is_active`, `created_at`)
+8. **orders** (**`order_id` [PK]**, *`customer_id` [FK -> customers]*, *`address_id` [FK -> addresses]*, *`status_id` [FK -> order_statuses]*, `created_at`, `shipped_at`, `total_amount`, `comment`)
+9. **order_items** (**`order_item_id` [PK]**, *`order_id` [FK -> orders]*, *`product_id` [FK -> products]*, `quantity`, `unit_price`), где `{order_id, product_id}` — потенциальный составной ключ `[UQ]`.
+10. **payments** (**`payment_id` [PK]**, *`order_id` [FK -> orders]*, *`method_id` [FK -> payment_methods]*, `amount`, `paid_at`, `payment_status`, `transaction_ref` [UQ])
+11. **reviews** (**`review_id` [PK]**, *`product_id` [FK -> products]*, *`customer_id` [FK -> customers]*, `rating`, `comment`, `created_at`), где `{product_id, customer_id}` — потенциальный составной ключ `[UQ]`.
+12. **audit_log** (**`log_id` [PK]**, `table_name`, `record_id`, `operation`, `old_value`, `new_value`, `changed_by`, `changed_at`)
+
+---
+
+### 2.3. Функциональные зависимости (ФЗ) для каждого отношения
+
+1. **`categories`**
+    - Ключи: `category_id`, `category_name`.
+    - ФЗ: `category_id → category_name, description`; `category_name → category_id, description`.
+
+2. **`brands`**
+    - Ключи: `brand_id`, `brand_name`.
+    - ФЗ: `brand_id → brand_name, country`; `brand_name → brand_id, country`.
+
+3. **`order_statuses`**
+    - Ключи: `status_id`, `status_name`.
+    - ФЗ: `status_id → status_name, is_final`; `status_name → status_id, is_final`.
+
+4. **`payment_methods`**
+    - Ключи: `method_id`, `method_name`.
+    - ФЗ: `method_id → method_name, is_active`; `method_name → method_id, is_active`.
+
+5. **`customers`**
+    - Ключи: `customer_id`, `email`, `phone`.
+    - ФЗ: `customer_id → full_name, email, phone, birth_date, registered_at` (и аналогично от потенциальных ключей `email` и `phone`). Неключевые атрибуты между собой не зависят.
+
+6. **`addresses`**
+    - Ключ: `address_id`.
+    - ФЗ: `address_id → customer_id, city, street_address, apartment, is_default`.
+    - *Примечание по 3НФ:* атрибут почтового индекса намеренно не включён в схему, чтобы исключить транзитивную зависимость вида `address_id → postal_code → city`.
+
+7. **`products`**
+    - Ключи: `product_id`, `sku`.
+    - ФЗ: `product_id → sku, product_name, category_id, brand_id, price, stock_qty, warranty_months, is_active, created_at` (аналогично от `sku`). Атрибуты категории и бренда вынесены в справочники, поэтому транзитивных зависимостей нет.
+
+8. **`orders`**
+    - Ключ: `order_id`.
+    - ФЗ: `order_id → customer_id, address_id, status_id, created_at, shipped_at, total_amount, comment`.
+    - *Примечание:* поле `total_amount` является вычисляемой суммой позиций заказа (контролируемая денормализация для ускорения выборки истории заказов); его целостность гарантируется триггером пересчёта `AFTER INSERT OR UPDATE OR DELETE` на `order_items`. Данные клиента и адреса вынесены в отдельные таблицы.
+
+9. **`order_items`**
+    - Ключи: `order_item_id`, `{order_id, product_id}`.
+    - ФЗ: `order_item_id → order_id, product_id, quantity, unit_price`; `{order_id, product_id} → order_item_id, quantity, unit_price`.
+    - *Важное пояснение:* наличие `unit_price` здесь **не нарушает 3НФ** и не зависит от `product_id`, поскольку `products.price` — это текущая цена товара в каталоге, а `order_items.unit_price` — историческая цена фиксации в момент оформления конкретного заказа (она остаётся неизменной даже при дальнейшем подорожании/удешевлении товара в каталоге).
+
+10. **`payments`**
+    - Ключи: `payment_id`, `transaction_ref`.
+    - ФЗ: `payment_id → order_id, method_id, amount, paid_at, payment_status, transaction_ref` (аналогично от `transaction_ref`).
+
+11. **`reviews`**
+    - Ключи: `review_id`, `{product_id, customer_id}`.
+    - ФЗ: `review_id → product_id, customer_id, rating, comment, created_at`; `{product_id, customer_id} → review_id, rating, comment, created_at`.
+
+12. **`audit_log`**
+    - Ключ: `log_id`.
+    - ФЗ: `log_id → table_name, record_id, operation, old_value, new_value, changed_by, changed_at`.
+
+---
+
+### 2.4. Обоснование соответствия 1НФ, 2НФ и 3НФ
+
+1. **Первая нормальная форма (1НФ):**
+   Все отношения находятся в 1НФ, так как:
+    - все значения атрибутов атомарны (например, адрес разделён на `city`, `street_address`, `apartment`; товары в заказе не перечислены списком в одной ячейке, а вынесены построчно в `order_items`);
+    - отсутствуют повторяющиеся группы столбцов (например, `product1, product2, product3`);
+    - каждая таблица имеет строго определённый первичный ключ (`PK`), порядок строк и столбцов не влияет на смысл данных.
+
+2. **Вторая нормальная форма (2НФ):**
+   Все отношения находятся в 1НФ и удовлетворяют требованиям 2НФ, так как каждый неключевой атрибут функционально полно зависит от всего первичного ключа (и любого потенциального ключа):
+    - в большинстве таблиц (`customers`, `products`, `orders`, `payments`, справочники) ключ состоит из одного атрибута — частичные зависимости невозможны по определению;
+    - в ассоциативных таблицах со сложными потенциальными ключами (`{order_id, product_id}` в `order_items` и `{product_id, customer_id}` в `reviews`) атрибуты `quantity`, `unit_price`, `rating`, `comment` характеризуют именно конкретную пару «заказ–товар» или «покупатель–товар» и не зависят только от одной части ключа.
+
+3. **Третья нормальная форма (3НФ):**
+   Все отношения находятся во 2НФ и удовлетворяют требованиям 3НФ, так как отсутствуют транзитивные зависимости неключевых атрибутов от первичного ключа через другие неключевые атрибуты:
+    - названия и описания категорий, брендов, статусов заказов и методов оплаты не дублируются в `products`, `orders` и `payments`, а вынесены в соответствующие справочники;
+    - ФИО, контакты и адреса покупателя не дублируются в таблице `orders`, а вынесены в `customers` и `addresses`.
+
+---
+
+### 2.5. Пример денормализованного варианта и его декомпозиция до 3НФ
+
+Рассмотрим исходную денормализованную («плоскую») таблицу приёма и учёта заказов **`Orders_Denormalized`**, которая могла бы вестись в электронной таблице Excel:
+
+`Orders_Denormalized (order_id, order_date, customer_name, customer_email, customer_phone, delivery_address, items_info, brand_country, status_name, total_amount)`
+
+**Пример строки в такой таблице:**
+- `order_id`: `101`
+- `customer_name`: `Смирнов Алексей Игоревич`
+- `delivery_address`: `Москва, ул. Ленина, д. 11, кв. 8`
+- `items_info`: `"iPhone 15 Pro (Apple, Смартфоны, 1 шт., 119990); AirPods Pro 2 (Apple, Аудиотехника, 2 шт., 24990)"`
+
+**Аномалии такой структуры:**
+- *Нарушение 1НФ:* в полях `items_info` и `delivery_address` хранятся неатомарные составные значения и списки.
+- *Аномалия вставки:* невозможно добавить новый товар или бренд в каталог, пока его никто не заказал.
+- *Аномалия обновления:* при смене телефона клиента или исправлении страны бренда нужно массово перезаписывать сотни прошлых строк заказов.
+- *Аномалия удаления:* при удалении единственного заказа клиента безвозвратно теряются данные о самом клиенте и товаре.
+
+#### Пошаговая декомпозиция до 3НФ:
+
+**Шаг 1. Приведение к 1НФ (обеспечение атомарности и избавление от списков):**
+Разбиваем адрес на атомарные поля (`city`, `street_address`, `apartment`), а список товаров `items_info` разворачиваем в отдельные строки. Получаем отношение `Orders_1NF` с составным ключом `{order_id, product_sku}`:
+`Orders_1NF (order_id [PK], product_sku [PK], order_date, customer_name, customer_email, customer_phone, city, street_address, apartment, product_name, category_name, brand_name, brand_country, quantity, unit_price, status_name)`
+
+**Шаг 2. Приведение к 2НФ (устранение частичных зависимостей от части составного ключа `{order_id, product_sku}`):**
+Анализируем зависимости:
+- `order_date, customer_*, city, street_address, apartment, status_name` зависят только от `order_id`;
+- `product_name, category_name, brand_name, brand_country` зависят только от `product_sku`;
+- от полного ключа `{order_id, product_sku}` зависят только `quantity` и `unit_price`.
+
+Декомпозируем на три таблицы:
+1. `Orders_2NF (order_id [PK], order_date, customer_name, customer_email, customer_phone, city, street_address, apartment, status_name)`
+2. `Products_2NF (product_sku [PK], product_name, category_name, brand_name, brand_country)`
+3. `Order_Items (order_id [PK, FK], product_sku [PK, FK], quantity, unit_price)` *(в физической модели добавлен суррогатный `order_item_id [PK]` и ограничение `UNIQUE (order_id, product_id)`).*
+
+**Шаг 3. Приведение к 3НФ (устранение транзитивных зависимостей):**
+В таблицах 2НФ остаются транзитивные зависимости:
+- в `Orders_2NF`: `order_id → customer_email → customer_name, customer_phone`; `order_id → status_id → status_name`; адрес зависит от клиента;
+- в `Products_2NF`: `product_sku → brand_name → brand_country` и `product_sku → category_name`.
+
+Выносим независимые сущности и справочники в отдельные отношения, заменяя текстовые дубликаты внешними ключами:
+1. `customers (customer_id [PK], full_name, email, phone, ...)`
+2. `addresses (address_id [PK], customer_id [FK], city, street_address, apartment, ...)`
+3. `order_statuses (status_id [PK], status_name, is_final)`
+4. `categories (category_id [PK], category_name, description)`
+5. `brands (brand_id [PK], brand_name, country)`
+6. `products (product_id [PK], sku, product_name, category_id [FK], brand_id [FK], price, ...)`
+7. `orders (order_id [PK], customer_id [FK], address_id [FK], status_id [FK], created_at, ...)`
+8. `order_items (order_item_id [PK], order_id [FK], product_id [FK], quantity, unit_price)`
+
+Таким образом, все отношения приведены к **третьей нормальной форме (3НФ)**, а аномалии вставки, обновления и удаления полностью устранены.
