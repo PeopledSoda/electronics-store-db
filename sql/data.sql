@@ -152,3 +152,133 @@ INSERT INTO products (sku, product_name, category_id, brand_id, price, stock_qty
                                                                                                                   ('DYS-PH04-GLD',  'Очиститель-увлажнитель воздуха Dyson PH04', 8, 10, 89990.00, 10, 24, TRUE),
                                                                                                                   ('SNY-PS5-PRO',   'Игровая консоль Sony PlayStation 5 Pro 2TB', 7, 3, 94990.00, 8, 12, TRUE),
                                                                                                                   ('LOG-MXKEYS-S',  'Клавиатура Logitech MX Keys S Graphite', 7, 9, 12490.00, 0, 24, FALSE);
+-- 8. Генерация 120 заказов, ~240 позиций, ~100 платежей и ~50 отзывов
+DO $$
+DECLARE
+i               INT;
+    j               INT;
+    v_customer_id   INT;
+    v_address_id    INT;
+    v_status_id     INT;
+    v_created_at    TIMESTAMP;
+    v_shipped_at    TIMESTAMP;
+    v_order_id      INT;
+    v_items_count   INT;
+    v_product_id    INT;
+    v_qty           INT;
+    v_price         NUMERIC(12,2);
+    v_order_total   NUMERIC(12,2);
+    v_method_id     INT;
+    v_review_text   TEXT;
+    v_rating        SMALLINT;
+    v_review_texts  TEXT[] := ARRAY[
+        'Отличное устройство, работает быстро, полностью оправдало ожидания.',
+        'Качественная сборка, доставили вовремя, рекомендую магазин!',
+        'Хорошее соотношение цены и качества, пользуюсь каждый день.',
+        'В целом доволен, но комплектация могла бы быть побогаче.',
+        'Товар оригинальный, гарантийный талон на месте, всё супер.'
+    ];
+BEGIN
+FOR i IN 1..120 LOOP
+        -- Выбираем клиента из 1..32 (клиенты 33..35 остаются без заказов для LEFT JOIN)
+        v_customer_id := 1 + ((i * 7) % 32);
+
+        -- Берём основной адрес этого клиента
+SELECT address_id INTO v_address_id
+FROM addresses
+WHERE customer_id = v_customer_id
+ORDER BY is_default DESC, address_id
+    LIMIT 1;
+
+-- Распределение статусов:
+-- 1..10: Новый (1), 11..20: Оплачен (2), 21..30: В сборке (3),
+-- 31..45: Отправлен (4), 46..108: Доставлен (5), 109..120: Отменен (6)
+IF i <= 10 THEN v_status_id := 1;
+        ELSIF i <= 20 THEN v_status_id := 2;
+        ELSIF i <= 30 THEN v_status_id := 3;
+        ELSIF i <= 45 THEN v_status_id := 4;
+        ELSIF i <= 108 THEN v_status_id := 5;
+ELSE v_status_id := 6;
+END IF;
+
+        -- Дата заказа распределена в пределах последнего года
+        v_created_at := TIMESTAMP '2024-05-01 09:00:00'
+                      + ((i * 3) || ' days')::INTERVAL
+                      + ((i % 10) || ' hours')::INTERVAL;
+
+        IF v_status_id IN (4, 5) THEN
+            v_shipped_at := v_created_at + INTERVAL '2 days';
+ELSE
+            v_shipped_at := NULL;
+END IF;
+
+INSERT INTO orders (customer_id, address_id, status_id, created_at, shipped_at, total_amount, comment)
+VALUES (
+           v_customer_id,
+           v_address_id,
+           v_status_id,
+           v_created_at,
+           v_shipped_at,
+           0,
+           CASE WHEN i % 5 = 0 THEN 'Позвонить за час до доставки' ELSE NULL END
+       )
+    RETURNING order_id INTO v_order_id;
+
+-- Генерируем от 1 до 3 позиций в заказе (товары 1..37; 38..40 без заказов)
+v_items_count := 1 + (i % 3);
+
+FOR j IN 1..v_items_count LOOP
+            v_product_id := 1 + ((i * 3 + j * 5) % 37);
+            v_qty := 1 + ((i + j) % 2);
+
+SELECT price INTO v_price FROM products WHERE product_id = v_product_id;
+
+INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+VALUES (v_order_id, v_product_id, v_qty, v_price)
+    ON CONFLICT (order_id, product_id) DO NOTHING;
+END LOOP;
+
+        -- Пересчитываем точную сумму заказа
+SELECT COALESCE(SUM(quantity * unit_price), 0) INTO v_order_total
+FROM order_items
+WHERE order_id = v_order_id;
+
+UPDATE orders SET total_amount = v_order_total WHERE order_id = v_order_id;
+
+-- Для статусов 2, 3, 4, 5 создаём успешный платёж (иногда + неудачную попытку)
+IF v_status_id IN (2, 3, 4, 5) THEN
+            v_method_id := 1 + (i % 4);
+
+            IF i % 15 = 0 THEN
+                INSERT INTO payments (order_id, method_id, amount, paid_at, payment_status, transaction_ref)
+                VALUES (v_order_id, 1, v_order_total, v_created_at + INTERVAL '5 minutes', 'Ошибка', 'TXN-ERR-' || v_order_id);
+END IF;
+
+INSERT INTO payments (order_id, method_id, amount, paid_at, payment_status, transaction_ref)
+VALUES (v_order_id, v_method_id, v_order_total, v_created_at + INTERVAL '15 minutes', 'Успешен', 'TXN-OK-' || v_order_id);
+END IF;
+
+        -- Для части доставленных заказов (статус 5) оставляем отзывы
+        IF v_status_id = 5 AND (i % 2 = 0 OR i % 3 = 0) THEN
+SELECT product_id INTO v_product_id
+FROM order_items
+WHERE order_id = v_order_id
+    LIMIT 1;
+
+v_rating := CASE
+                WHEN i % 11 = 0 THEN 3
+                WHEN i % 4 = 0 THEN 4
+                ELSE 5
+END;
+
+            v_review_text := CASE
+                WHEN i % 7 = 0 THEN NULL
+                ELSE v_review_texts[1 + (i % 5)]
+END;
+
+INSERT INTO reviews (product_id, customer_id, rating, comment, created_at)
+VALUES (v_product_id, v_customer_id, v_rating, v_review_text, v_shipped_at + INTERVAL '4 days')
+    ON CONFLICT (product_id, customer_id) DO NOTHING;
+END IF;
+END LOOP;
+END $$;
