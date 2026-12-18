@@ -164,3 +164,156 @@ WHERE c.customer_id IN (
     WHERE r.customer_id = c.customer_id
 )
 ORDER BY c.full_name;
+-- 10. CTE (WITH) + нарастающий итог
+-- Задача: Помесячная динамика выручки по неотменённым заказам с расчётом среднего чека.
+WITH monthly_sales AS (
+    SELECT
+        DATE_TRUNC('month', o.created_at)::DATE AS sales_month,
+        COUNT(o.order_id)                       AS orders_cnt,
+        SUM(o.total_amount)                     AS revenue
+    FROM orders o
+             INNER JOIN order_statuses os ON o.status_id = os.status_id
+    WHERE os.status_name <> 'Отменен'
+    GROUP BY DATE_TRUNC('month', o.created_at)
+)
+SELECT
+    TO_CHAR(sales_month, 'YYYY-MM')           AS month_label,
+    orders_cnt,
+    revenue,
+    ROUND(revenue / NULLIF(orders_cnt, 0), 2) AS avg_order_check,
+    SUM(revenue) OVER (ORDER BY sales_month)  AS cumulative_revenue
+FROM monthly_sales
+ORDER BY sales_month;
+
+-- 11. Оконные функции (DENSE_RANK, SUM() OVER с PARTITION BY)
+-- Задача: Рейтинг товаров по выручке внутри каждой категории + доля товара в выручке категории (%).
+WITH product_revenue AS (
+    SELECT
+        cat.category_name,
+        p.product_name,
+        SUM(oi.quantity)                 AS total_qty,
+        SUM(oi.quantity * oi.unit_price) AS product_rev
+    FROM order_items oi
+             INNER JOIN products p        ON oi.product_id = p.product_id
+             INNER JOIN categories cat    ON p.category_id = cat.category_id
+             INNER JOIN orders o          ON oi.order_id = o.order_id
+             INNER JOIN order_statuses os ON o.status_id = os.status_id
+    WHERE os.status_name <> 'Отменен'
+    GROUP BY cat.category_name, p.product_name
+)
+SELECT
+    category_name,
+    product_name,
+    total_qty,
+    product_rev,
+    DENSE_RANK() OVER (PARTITION BY category_name ORDER BY product_rev DESC) AS rank_in_category,
+    ROUND(
+            100.0 * product_rev / SUM(product_rev) OVER (PARTITION BY category_name),
+            2
+    ) AS category_share_pct
+FROM product_revenue
+ORDER BY category_name, rank_in_category;
+
+-- 12. Операции над множествами (EXCEPT)
+-- Задача: Найти покупателей с доставленными заказами, которые ещё не оставили ни одного отзыва
+--         (база для email-рассылки с просьбой оценить покупку).
+SELECT
+    c.customer_id,
+    c.full_name,
+    c.email
+FROM customers c
+         INNER JOIN orders o          ON c.customer_id = o.customer_id
+         INNER JOIN order_statuses os ON o.status_id = os.status_id
+WHERE os.status_name = 'Доставлен'
+
+EXCEPT
+
+SELECT
+    c.customer_id,
+    c.full_name,
+    c.email
+FROM customers c
+         INNER JOIN reviews r ON c.customer_id = r.customer_id
+ORDER BY customer_id;
+
+-- 13. Выражения CASE, работа со строками и датами
+-- Задача: Сегментация всех клиентов по сумме выкупленных заказов, маскирование телефона
+--         и расчёт количества дней с момента последнего заказа.
+SELECT
+    c.customer_id,
+    SPLIT_PART(c.full_name, ' ', 1) || ' ' || LEFT(SPLIT_PART(c.full_name, ' ', 2), 1) || '.' AS short_name,
+    LEFT(c.phone, 5) || '***' || RIGHT(c.phone, 4) AS masked_phone,
+    COUNT(o.order_id) AS delivered_orders,
+    COALESCE(SUM(o.total_amount), 0.00) AS total_spent,
+    (CURRENT_DATE - MAX(o.created_at)::DATE) AS days_since_last_order,
+    CASE
+    WHEN COALESCE(SUM(o.total_amount), 0) >= 350000 THEN 'VIP'
+    WHEN COALESCE(SUM(o.total_amount), 0) >= 150000 THEN 'Постоянный'
+    WHEN COUNT(o.order_id) > 0                      THEN 'Базовый'
+    ELSE 'Без покупок'
+END AS customer_segment
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+    AND o.status_id = (SELECT status_id FROM order_statuses WHERE status_name = 'Доставлен')
+GROUP BY c.customer_id, c.full_name, c.phone
+ORDER BY total_spent DESC, c.customer_id;
+
+-- 14. Создание представления (CREATE VIEW)
+-- Задача: Витрина каталога товаров с категориями, брендами, статусом остатка и средним рейтингом.
+CREATE OR REPLACE VIEW v_product_catalog_summary AS
+SELECT
+    p.product_id,
+    p.sku,
+    p.product_name,
+    cat.category_name,
+    b.brand_name,
+    p.price,
+    p.stock_qty,
+    CASE
+        WHEN p.stock_qty = 0   THEN 'Нет в наличии'
+        WHEN p.stock_qty <= 15 THEN 'Заканчивается'
+        ELSE 'В наличии'
+        END AS availability_status,
+    p.warranty_months,
+    COUNT(DISTINCT r.review_id)          AS reviews_count,
+    ROUND(COALESCE(AVG(r.rating), 0), 2) AS avg_rating,
+    p.is_active
+FROM products p
+         INNER JOIN categories cat ON p.category_id = cat.category_id
+         INNER JOIN brands b       ON p.brand_id = b.brand_id
+         LEFT JOIN reviews r       ON p.product_id = r.product_id
+GROUP BY p.product_id, p.sku, p.product_name, cat.category_name, b.brand_name,
+         p.price, p.stock_qty, p.warranty_months, p.is_active;
+
+-- 15. Выборка из представления (CREATE VIEW)
+-- Задача: Получить из витрины активные товары с высоким рейтингом (>= 4.5), отсортированные по остатку.
+SELECT
+    sku,
+    product_name,
+    category_name,
+    price,
+    stock_qty,
+    availability_status,
+    avg_rating,
+    reviews_count
+FROM v_product_catalog_summary
+WHERE is_active = TRUE
+  AND avg_rating >= 4.5
+ORDER BY stock_qty ASC, avg_rating DESC;
+
+-- 16. Поиск операционных проблем (неотгруженные заказы и сверка оплат)
+-- Задача: Найти заказы в статусе «Оплачен» или «В сборке» без даты отгрузки и сверить баланс оплаты.
+SELECT
+    o.order_id,
+    os.status_name,
+    o.created_at,
+    o.total_amount,
+    COALESCE(SUM(pay.amount) FILTER (WHERE pay.payment_status = 'Успешен'), 0.00) AS paid_amount,
+    o.total_amount - COALESCE(SUM(pay.amount) FILTER (WHERE pay.payment_status = 'Успешен'), 0.00) AS balance_due
+FROM orders o
+         INNER JOIN order_statuses os ON o.status_id = os.status_id
+         LEFT JOIN payments pay       ON o.order_id = pay.order_id
+WHERE os.status_name IN ('Оплачен', 'В сборке')
+  AND o.shipped_at IS NULL
+GROUP BY o.order_id, os.status_name, o.created_at, o.total_amount
+ORDER BY o.created_at ASC;
